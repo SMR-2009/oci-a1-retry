@@ -2,7 +2,7 @@ name: OCI A1 hunt
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,9 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -67,11 +69,12 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ -f "$HOME/a1-result.txt" ]; then
-            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2)
+            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2 || true)
             if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
               EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --search "OCI A1 instance is ready in:title" --limit 1 --json number --jq 'length' || echo 0)
               if [ "$EXISTING" = "0" ]; then
                 gh issue create -R "$GITHUB_REPOSITORY" \
+                  --assignee "$GITHUB_REPOSITORY_OWNER" \
                   --title "OCI A1 instance is ready: $IP" \
                   --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled." || true
               fi
@@ -86,7 +89,7 @@ jobs:
         run: |
           IP=""
           if [ -f "$HOME/a1-result.txt" ]; then
-            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2)
+            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2 || true)
           fi
           if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
             echo "Instance result present; not chaining."

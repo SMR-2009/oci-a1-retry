@@ -9,7 +9,7 @@ This is a port of a local retry loop (`a1-retry.py`) to GitHub Actions.
 - One GitHub Actions run hunts continuously for **5 hours 15 minutes** (`RUN_SECONDS=18900`):
   - Real `launch_instance` attempt for **2 OCPU / 12 GB** every **150 seconds** (~24/hour), rotating across availability domains. No read-only capacity-report polling is used.
   - This follows the direct-launch approach used by community scripts (GhostDev ~60s rounds, controlcloud ~120s, startups.town/CodeWing ~13-15 min); 150s keeps us between them while avoiding the aggressive launch throttling seen earlier.
-- When the 5h15m window ends with no instance, the job queues the next run of this workflow itself using `workflow_dispatch` (the same `GITHUB_TOKEN` the run already has). A `*/15 * * * *` cron remains only as a backup; GitHub's scheduled triggers can be delayed or dropped and are not relied on for continuity.
+- When the 5h15m window ends with no instance, the job queues the next run of this workflow itself using `workflow_dispatch` (the same `GITHUB_TOKEN` the run already has). A `7,22,37,52 * * * *` cron (offset from the top of the hour) remains only as a backup; GitHub's scheduled triggers can be delayed or dropped and are not relied on for continuity.
 - `concurrency` (group `oci-a1-hunt`, `cancel-in-progress: false`) guarantees only one hunt run executes at a time, and the lock file is a second guard.
 - Pre-launch Always Free guardrails, measured against live tenancy state across active compartments and availability domains:
   - A1 total `<= 2 OCPU / 12 GB` after adding this instance
@@ -19,6 +19,20 @@ This is a port of a local retry loop (`a1-retry.py`) to GitHub Actions.
 - Duplicate protection: fail-closed instance list before every launch, `opc_retry_token` reuse/reconciliation on ambiguous errors, one running loop via `concurrency` + lock file.
 - Error handling: capacity → keep probing every 150s; HTTP 429 on launch → block launches 900s→1800s (honours `Retry-After`); auth/quota/parameter errors → stop loudly (and do not chain, so a broken setup does not loop silently); network/list/storage failures → back off and never launch blind.
 - On success, waits for `RUNNING`, looks up the public IP, writes `~/a1-result.txt`, opens a **GitHub issue** with the IP, and **disables the workflow** so it never launches again.
+
+## How it compares (Dec 2026)
+
+| Project | Trigger / continuity | Launch attempts | Size | Extra safeguards |
+| --- | --- | --- | --- | --- |
+| **This repo** | 5h15m window, self-chains next run via `workflow_dispatch`; cron backup | real launch every 150s (~24/hr) | 2 OCPU / 12 GB / 200 GB boot | retry token + reconcile, tenancy-wide storage/OCPU guardrails, home-region + clock checks, compartments, issue + auto-disable |
+| [MuhammadAhmadRaza087/oracle_sniper](https://github.com/MuhammadAhmadRaza087/oracle_sniper) (38★, 220 forks) | cron every 15 min, 25-min run; relies on cron (no self-chain) | round every 60s: 2/12 then 1/6 (3s apart) | 2/12 fallback 1/6, 100 GB boot | duplicate name check, masks OCIDs/IPs, email, auto-disable; no retry token / guardrails |
+| [carlosblm/oracle-vps-retry](https://github.com/carlosblm/oracle-vps-retry) | 5h30m window, self-chains next run via `workflow_dispatch`; 6h cron backup | every 90s | 1 OCPU / 6 GB only | issue + auto-disable; no retry token / guardrails |
+| [MadManJohnSmith/oci-a1-capacity](https://github.com/MadManJohnSmith/oci-a1-capacity) | local systemd primary; optional workflow chains short runs via `repository_dispatch` | one attempt per run (dispatch chained) | 2/12 (configurable) | `opc_retry_token`, reconciliation, Retry-After ≤600s; workflow currently disabled in favour of local monitor |
+| [hariharank6/oci-retry-action](https://github.com/hariharank6/oci-retry-action) | cron every 5 min, one attempt/run | one per cron tick | 2/12 | Node SDK, duplicate check, auto-disable; no retry token / guardrails |
+| [pahujarvp/oci-mumbai-hunter](https://github.com/pahujarvp/oci-mumbai-hunter) | cron every 30 min, 25-min job loop | every 60s | 2/12, 50 GB | Mumbai-focused; hardcoded compartment OCID in workflow; no retry token / guardrails |
+| [asim13june/oci-a1-launcher](https://github.com/asim13june/oci-a1-launcher) | cron every 30 min, 5.5h job loop; relies on cron to restart | 60s rounds, 2/12 then 1/6 | 2/12 or 1/6, 100 GB | also Micro VMs, notifications; no retry token / guardrails |
+
+Deliberately different from most of the crowd: we use **2 OCPU / 12 GB only** (no 1 OCPU / 6 GB fallback), **200 GB boot**, **150s** between real launches (conservative: avoids the launch 429s seen with tighter pacing; `oracle_sniper`/`carlosblm` go faster), **no capacity-report gating** (Oracle's report is best-effort and can be wrong both ways — oracle/oci-cli#748), and a **pinned Python SDK** instead of installing the OCI CLI every run.
 
 ## Required repository secrets
 
@@ -37,7 +51,8 @@ Set up a dedicated API key in OCI, add it here, and **delete that API key once t
 - Verified locally with the direct-launch-only script (15s window): started, logged `next direct launch probe in 6s`, ran one real `launch_instance` probe at ~10s (capacity gone), logged `next direct probe in 150s`, and exited cleanly at the window deadline.
 - Verified separately on this repo: a workflow step using `GITHUB_TOKEN` with `actions: write` can dispatch another `workflow_dispatch` workflow run (test workflows since removed).
 - **Not yet verified live:** the full 5h15m window chaining into the next run, and the complete `launch → PROVISIONING → RUNNING → public IP → issue/disable` path. No Always Free A1 capacity has been available yet.
-- GitHub-hosted runner cron can be delayed or occasionally skipped at busy times; the self-chaining design exists so continuity does not depend on it.
+- GitHub-hosted runner cron can be delayed or occasionally skipped at busy times (2026 measurements: many `*/5`/`*/15` schedules delivered far fewer runs than asked; GitHub docs call it best-effort). The self-chaining design exists so continuity does not depend on it.
+- 2026-12-26 workflow hardening: `actions/checkout@v7` with `persist-credentials: false`, `actions/setup-python@v7`, cron offset to `7,22,37,52 * * * *`, owner assigned on the success issue. These edits are YAML-validated; the next chained run (not the then-running job) picks them up.
 
 ## Stopping / restarting
 
@@ -53,6 +68,6 @@ If a run reaches `RUNNING` but the public IP lookup still shows `PENDING`, the c
 
 ## Notes
 
-- GitHub Additional Product Terms (effective 2026-08-27) say GitHub-hosted runners must not be used for activity unrelated to the production, testing, deployment or publication of the associated project, and that excessive usage in public repositories may lead to restrictions. This repo runs its own tool continuously via self-chaining; if GitHub objects, reduce to scheduled/manual runs or host it on a server you control.
+- GitHub Additional Product Terms (effective 2026-08-27) say GitHub-hosted runners must not be used for activity unrelated to the production, testing, deployment or publication of the associated project, and that excessive usage in public repositories may lead to restrictions. hitrov/oci-arm-host-capacity's README explicitly warns that an endless GitHub Actions run violates the Terms of Use, and Project Pythia documented an account shadowban citing the Actions terms. This repo runs its own tool continuously via self-chaining; if GitHub objects, reduce to scheduled/manual runs or host it on a server you control.
 - Do not commit keys, config, OCIDs or logs. This repository only needs the workflow, `a1-retry.py`, `requirements.txt` and this README.
 - Keep the instance busy enough to avoid Oracle's idle-reclamation rule (7-day p95 CPU, network and memory under 20%).
