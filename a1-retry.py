@@ -2,7 +2,6 @@ import email.utils
 import json
 import logging
 import os
-import random
 import re
 import sys
 import time
@@ -632,7 +631,6 @@ def main():
     else:
         launch_block_until = time.time() + INITIAL_LAUNCH_BLOCK
         last_launch = time.time()
-    rate_limit_block_until = 0.0
     rate_block = RATE_BLOCK_START
     log(
         f"Retry loop v5.4 started: pid={os.getpid()} name={NAME} shape={SHAPE} {int(OCPUS)}/{int(MEMORY_GBS)} boot={BOOT_GBS}GB "
@@ -913,7 +911,6 @@ def main():
                             if retry_after:
                                 wait_s = max(wait_s, retry_after)
                             launch_block_until = time.time() + wait_s
-                            rate_limit_block_until = launch_block_until
                             log(
                                 f"attempt {attempts}: rate limited ({text[:200]}), blocking launches {wait_s}s "
                                 f"(retry-after header={retry_after})"
