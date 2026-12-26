@@ -39,6 +39,18 @@ Set up a dedicated API key in OCI, add it here, and **delete that API key once t
 - **Not yet verified live:** the full 5h15m window chaining into the next run, and the complete `launch → PROVISIONING → RUNNING → public IP → issue/disable` path. No Always Free A1 capacity has been available yet.
 - GitHub-hosted runner cron can be delayed or occasionally skipped at busy times; the self-chaining design exists so continuity does not depend on it.
 
+## Stopping / restarting
+
+```bash
+gh workflow disable hunt.yml -R SMR-2009/oci-a1-retry   # stop future runs (does not cancel the active job)
+gh run list -R SMR-2009/oci-a1-retry --workflow hunt.yml --limit 1
+gh run cancel <run-id> -R SMR-2009/oci-a1-retry         # cancel the active long job
+gh workflow enable hunt.yml -R SMR-2009/oci-a1-retry
+gh workflow run hunt.yml -R SMR-2009/oci-a1-retry       # start a fresh run
+```
+
+If a run reaches `RUNNING` but the public IP lookup still shows `PENDING`, the chain step keeps going (does not treat PENDING as success) so the next run can pick up the IP, open the issue and disable the workflow.
+
 ## Notes
 
 - GitHub Additional Product Terms (effective 2026-08-27) say GitHub-hosted runners must not be used for activity unrelated to the production, testing, deployment or publication of the associated project, and that excessive usage in public repositories may lead to restrictions. This repo runs its own tool continuously via self-chaining; if GitHub objects, reduce to scheduled/manual runs or host it on a server you control.
