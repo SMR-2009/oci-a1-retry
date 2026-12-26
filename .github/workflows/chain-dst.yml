@@ -1,0 +1,14 @@
+name: chain-test-dst
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  target:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Target ran
+        run: echo "chain dispatch worked"
