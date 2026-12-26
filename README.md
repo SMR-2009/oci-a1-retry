@@ -33,6 +33,7 @@ Set up a dedicated API key in OCI, add it here, and **delete that API key once t
 ## Verification status
 
 - Guardrail helpers, classifier, retry-token logic, status handling: unit-tested locally on the source loop.
+- Verified on GitHub Actions (2026-12-26, `workflow_dispatch` run): Ubuntu runner installed the OCI SDK, wrote secrets to files, authenticated, resolved image/subnet, passed clock/home-region checks and guardrails, polled the capacity report 17 times, made 2 real `launch_instance` probes (both returned out of host capacity), and exited cleanly at the 200s window.
 - **Not yet verified live:** the complete `launch → PROVISIONING → RUNNING → public IP → issue/disable` path on this GitHub Actions runner. No Always Free A1 capacity has been available yet.
 - GitHub-hosted runner cron can be delayed or occasionally skipped at busy times (GitHub docs); a run window may overlap, in which case `concurrency` queues the next run.
 - Public repositories automatically disable scheduled workflows after 60 days with no repository activity.
