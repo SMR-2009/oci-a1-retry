@@ -1,0 +1,77 @@
+name: OCI A1 hunt
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+concurrency:
+  group: oci-a1-hunt
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install OCI SDK
+        run: pip install -r requirements.txt
+
+      - name: Write OCI config, key and SSH public key
+        env:
+          OCI_CONFIG: ${{ secrets.OCI_CONFIG }}
+          OCI_API_KEY: ${{ secrets.OCI_API_KEY }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+        run: |
+          set -e
+          mkdir -p ~/.oci ~/.ssh
+          chmod 700 ~/.oci ~/.ssh
+          printf '%s\n' "$OCI_CONFIG" > ~/.oci/config
+          printf '%s\n' "$OCI_API_KEY" > ~/.oci/oci_api_key.pem
+          printf '%s\n' "$OCI_SSH_PUBLIC_KEY" > ~/.ssh/oci_main.pub
+          chmod 600 ~/.oci/config ~/.oci/oci_api_key.pem
+          chmod 644 ~/.ssh/oci_main.pub
+
+      - name: Hunt for A1 capacity
+        env:
+          RUN_SECONDS: "200"
+        run: python a1-retry.py
+
+      - name: Publish result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### OCI A1 hunt run"
+            echo '```json'
+            cat "$HOME/a1-status.json" 2>/dev/null || echo "{}"
+            echo
+            echo '```'
+            if [ -f "$HOME/a1-result.txt" ]; then
+              echo '```'
+              cat "$HOME/a1-result.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$HOME/a1-result.txt" ]; then
+            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2)
+            if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
+              gh issue create \
+                --title "OCI A1 instance is ready: $IP" \
+                --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled." || true
+              gh workflow disable "hunt.yml" || true
+            fi
+          fi

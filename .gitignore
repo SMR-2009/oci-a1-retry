@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.oci/
+.ssh/
+*.pem
+a1-retry.log*
+a1-result.txt
+a1-status.json
+a1-retry.lock
+a1-notified.json
