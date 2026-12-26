@@ -6,7 +6,7 @@ This is a port of a local retry loop (`a1-retry.py`) to GitHub Actions.
 
 ## How it works
 
-- Runs on a schedule every 5 minutes (`2-59/5 * * * *`, offset from the top of the hour) plus manual `workflow_dispatch`.
+- Runs on a schedule every 5 minutes (`*/5 * * * *`) plus manual `workflow_dispatch`. GitHub may delay or occasionally drop a scheduled run at busy times.
 - Each run has a **200 second** hunt window:
   - Read-only `CreateComputeCapacityReport` polling every 10s (±2s jitter) — launches immediately if it reports `AVAILABLE`.
   - Real `launch_instance` direct probe about every 150s even while the report says `OUT_OF_HOST_CAPACITY` (the report is only a best-effort snapshot and can miss slots).
