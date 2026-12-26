@@ -2,7 +2,7 @@ name: OCI A1 hunt
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -46,7 +46,7 @@ jobs:
 
       - name: Hunt for A1 capacity
         env:
-          RUN_SECONDS: "200"
+          RUN_SECONDS: "18900"
         run: python a1-retry.py
 
       - name: Publish result
@@ -69,9 +69,24 @@ jobs:
           if [ -f "$HOME/a1-result.txt" ]; then
             IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2)
             if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
-              gh issue create \
-                --title "OCI A1 instance is ready: $IP" \
-                --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled." || true
-              gh workflow disable "hunt.yml" || true
+              EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --search "OCI A1 instance is ready in:title" --limit 1 --json number --jq 'length' || echo 0)
+              if [ "$EXISTING" = "0" ]; then
+                gh issue create -R "$GITHUB_REPOSITORY" \
+                  --title "OCI A1 instance is ready: $IP" \
+                  --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled." || true
+              fi
+              gh workflow disable "hunt.yml" -R "$GITHUB_REPOSITORY" || true
             fi
           fi
+
+      - name: Chain next hunt run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$HOME/a1-result.txt" ]; then
+            echo "Instance result present; not chaining."
+            exit 0
+          fi
+          gh workflow run hunt.yml -R "$GITHUB_REPOSITORY" --ref main
+          echo "Queued next hunt run."
