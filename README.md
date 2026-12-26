@@ -17,7 +17,7 @@ This is a port of a local retry loop (`a1-retry.py`) to GitHub Actions.
   - shape allowlist: `VM.Standard.A1.Flex` only
   - home region check, Oracle web-endpoint clock-skew check, in-transit encryption on
 - Duplicate protection: fail-closed instance list before every launch, `opc_retry_token` reuse/reconciliation on ambiguous errors, one running loop via `concurrency` + lock file.
-- Error handling: capacity → keep polling; HTTP 429 on launch → block launches 900s→1800s (honours `Retry-After`); auth/quota/parameter errors → stop loudly (and do not chain, so a broken setup does not loop silently); network/list/storage failures → back off and never launch blind.
+- Error handling: capacity → keep probing every 150s; HTTP 429 on launch → block launches 900s→1800s (honours `Retry-After`); auth/quota/parameter errors → stop loudly (and do not chain, so a broken setup does not loop silently); network/list/storage failures → back off and never launch blind.
 - On success, waits for `RUNNING`, looks up the public IP, writes `~/a1-result.txt`, opens a **GitHub issue** with the IP, and **disables the workflow** so it never launches again.
 
 ## Required repository secrets
