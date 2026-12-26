@@ -41,5 +41,6 @@ Set up a dedicated API key in OCI, add it here, and **delete that API key once t
 
 ## Notes
 
+- GitHub Additional Product Terms (effective 2026-08-27) say GitHub-hosted runners must not be used for activity unrelated to the production, testing, deployment or publication of the associated project, and that excessive usage in public repositories may lead to restrictions. This repo runs its own tool continuously via self-chaining; if GitHub objects, reduce to scheduled/manual runs or host it on a server you control.
 - Do not commit keys, config, OCIDs or logs. This repository only needs the workflow, `a1-retry.py`, `requirements.txt` and this README.
 - Keep the instance busy enough to avoid Oracle's idle-reclamation rule (7-day p95 CPU, network and memory under 20%).
