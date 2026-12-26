@@ -46,8 +46,6 @@ MAX_TOTAL_MEMORY_GBS = 12.0
 MAX_TOTAL_STORAGE_GBS = 200.0
 MAX_A1_INSTANCES = 2
 
-POLL_INTERVAL = 10
-POLL_JITTER = 2
 DIRECT_PROBE_INTERVAL = 150
 MIN_LAUNCH_GAP = 60
 INITIAL_LAUNCH_BLOCK = 60
@@ -55,7 +53,6 @@ RATE_BLOCK_START = 900
 RATE_BLOCK_MAX = 1800
 SLEEP_TRANSIENT = 30
 MAX_TRANSIENT = 10
-MAX_REPORT_FAILS = 10
 NET_BACKOFF_START = 30
 NET_BACKOFF_MAX = 300
 RUNNING_POLLS = 90
@@ -286,29 +283,6 @@ def wrong_shape_main(mains):
     return next((i for i in mains if getattr(i, "shape", None) != SHAPE), None)
 
 
-def capacity_details(tenancy, ad):
-    return models.CreateComputeCapacityReportDetails(
-        compartment_id=tenancy,
-        availability_domain=ad,
-        shape_availabilities=[
-            models.CreateCapacityReportShapeAvailabilityDetails(
-                instance_shape=SHAPE,
-                instance_shape_config=models.CapacityReportInstanceShapeConfig(
-                    ocpus=OCPUS, memory_in_gbs=MEMORY_GBS
-                ),
-            )
-        ],
-    )
-
-
-def capacity_status(report):
-    entries = list(report.shape_availabilities or [])
-    statuses = [e.availability_status for e in entries]
-    if "AVAILABLE" in statuses:
-        return "AVAILABLE"
-    return statuses[0] if statuses else "UNKNOWN"
-
-
 def launch_details(tenancy, ad, subnet_id, image_id, pubkey):
     return models.LaunchInstanceDetails(
         compartment_id=tenancy,
@@ -495,19 +469,8 @@ def run_check(ctx):
         print(f"block+boot storage: {storage:g} GB used of {int(MAX_TOTAL_STORAGE_GBS)} GB")
     except Exception as exc:
         print(f"storage: ERROR {type(exc).__name__}: {exc}")
-    for ad in ctx["ads"]:
-        try:
-            report = ctx["compute"].create_compute_capacity_report(capacity_details(ctx["tenancy"], ad)).data
-            status = capacity_status(report)
-            print(f"capacity {ad}: {status}")
-        except Exception as exc:
-            print(f"capacity {ad}: ERROR {type(exc).__name__}: {str(exc)[:200]}")
     offset = fetch_clock_offset()
     print(f"clock offset: {'unknown (unreachable)' if offset is None else f'{offset:+.1f}s'}")
-
-
-def sleep_poll():
-    time.sleep(max(1.0, POLL_INTERVAL + random.uniform(-POLL_JITTER, POLL_JITTER)))
 
 
 def wait_for_running(compute, iid):
@@ -663,8 +626,6 @@ def main():
     image_name = ctx["image_name"]
     if ctx["home_warning"]:
         log(ctx["home_warning"])
-    cap_reqs = {ad: capacity_details(tenancy, ad) for ad in ads}
-
     if RUN_SECONDS > 0:
         launch_block_until = time.time()
         last_launch = time.time() - (DIRECT_PROBE_INTERVAL - 10)
@@ -675,7 +636,7 @@ def main():
     rate_block = RATE_BLOCK_START
     log(
         f"Retry loop v5.4 started: pid={os.getpid()} name={NAME} shape={SHAPE} {int(OCPUS)}/{int(MEMORY_GBS)} boot={BOOT_GBS}GB "
-        f"AD={','.join(ads)} poll~{POLL_INTERVAL}s direct_probe={DIRECT_PROBE_INTERVAL}s"
+        f"AD={','.join(ads)} direct_probe_only={DIRECT_PROBE_INTERVAL}s (no capacity-report polling)"
         + (f" window={RUN_SECONDS}s" if RUN_SECONDS > 0 else "")
     )
     log(f"Image: {image_name} ({image_id})")
@@ -690,8 +651,15 @@ def main():
         log(f"Run window: {RUN_SECONDS}s; first direct probe due after ~10s; no restart cooldown")
         deadline = time.monotonic() + RUN_SECONDS
     else:
-        log(f"Launch cooldown: no launch attempts for {INITIAL_LAUNCH_BLOCK}s after start; capacity polling is active")
+        log(f"Launch cooldown: no launch attempts for {INITIAL_LAUNCH_BLOCK}s after start")
         deadline = None
+
+    def sleep_until(ts):
+        remaining = ts - time.time()
+        if deadline is not None:
+            remaining = min(remaining, max(0.0, deadline - time.monotonic()))
+        if remaining > 0:
+            wait_with_heartbeat(remaining)
 
     clock_ok = check_clock()
     last_clock_check = time.time()
@@ -702,7 +670,6 @@ def main():
     rate_limit_hits = 0
     transient = 0
     listfail = 0
-    report_fails = 0
     usage_fails = 0
     pending_token = None
     probe_index = 0
@@ -786,141 +753,39 @@ def main():
                         log("Cleared stale result file from an earlier run (no live Main instance).")
                     except OSError:
                         pass
-                available_ads = []
-                status_parts = []
-                report_error = False
-                fallback = False
-                for ad in ads:
-                    try:
-                        report = compute.create_compute_capacity_report(cap_reqs[ad]).data
-                        status = capacity_status(report)
-                        report_fails = 0
-                        if time.time() >= rate_limit_block_until:
-                            update_status(last_error="")
-                    except oci.exceptions.ServiceError as exc:
-                        text = f"{exc.status} {exc.code}: {exc.message}"
-                        if exc.status == 429 or RATE_RE.search(f"{exc.code} {exc.message}"):
-                            if available_ads:
-                                rate_limit_hits += 1
-                                log(f"{ad}: capacity report throttled (429) after an earlier AD was AVAILABLE; proceeding with available AD")
-                                break
-                            rate_limit_hits += 1
-                            msg = "capacity report throttled (429); retrying in 60s"
-                            log(msg)
-                            update_status(
-                                polls=poll_no,
-                                rate_limit_hits=rate_limit_hits,
-                                last_capacity_result="RATE_LIMITED",
-                                last_error=msg,
-                                next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
-                            )
-                            wait_with_heartbeat(60)
-                            report_error = True
-                            break
-                        if classify_service_error(exc) == "fatal":
-                            return fail(f"FATAL capacity report error: {text}")
-                        if available_ads:
-                            log(f"{ad}: capacity report error ({text[:200]}) after an earlier AD was AVAILABLE; proceeding with available AD")
-                            break
-                        report_fails += 1
-                        log(f"capacity report error ({report_fails}/{MAX_REPORT_FAILS}): {text[:250]}")
-                        update_status(
-                            polls=poll_no,
-                            last_capacity_result="ERROR",
-                            last_error=f"capacity report error: {exc.code}",
-                            next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
-                        )
-                        if report_fails >= MAX_REPORT_FAILS:
-                            log("capacity report unavailable repeatedly; falling back to one direct launch attempt this cycle")
-                            fallback = True
-                            report_fails = 0
-                            fallback_ad = ads[probe_index % len(ads)]
-                            probe_index = (probe_index + 1) % len(ads)
-                            status_parts.append(f"{fallback_ad}=FALLBACK")
-                            available_ads = [fallback_ad]
-                            report_error = False
-                        else:
-                            wait_with_heartbeat(30)
-                            report_error = True
-                        break
-                    except Exception as exc:
-                        if available_ads:
-                            log(f"{ad}: capacity report error ({type(exc).__name__}: {str(exc)[:200]}) after an earlier AD was AVAILABLE; proceeding with available AD")
-                            break
-                        report_fails += 1
-                        log(f"capacity report error ({report_fails}/{MAX_REPORT_FAILS}): {type(exc).__name__}: {str(exc)[:200]}")
-                        update_status(
-                            polls=poll_no,
-                            last_capacity_result="ERROR",
-                            last_error=f"capacity report error: {type(exc).__name__}",
-                            next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
-                        )
-                        if report_fails >= MAX_REPORT_FAILS:
-                            log("capacity report unavailable repeatedly; falling back to one direct launch attempt this cycle")
-                            fallback = True
-                            report_fails = 0
-                            fallback_ad = ads[probe_index % len(ads)]
-                            probe_index = (probe_index + 1) % len(ads)
-                            status_parts.append(f"{fallback_ad}=FALLBACK")
-                            available_ads = [fallback_ad]
-                            report_error = False
-                        else:
-                            wait_with_heartbeat(30)
-                            report_error = True
-                        break
-                    status_parts.append(f"{ad}={status}")
-                    if status == "AVAILABLE":
-                        available_ads.append(ad)
-                now = time.time()
-                if report_error:
-                    if now - last_launch < DIRECT_PROBE_INTERVAL or now < launch_block_until:
-                        continue
-                    target_ad = ads[probe_index % len(ads)]
-                    probe_index = (probe_index + 1) % len(ads)
-                    source = "periodic direct probe (capacity report unavailable)"
-                    log(f"poll {poll_no}: capacity report unavailable; {int(now - last_launch)}s since last launch -> direct probe")
-                elif not available_ads:
-                    status_text = ", ".join(status_parts) if len(ads) > 1 else (status_parts[0].split("=", 1)[1] if status_parts else "UNKNOWN")
-                    update_status(
-                        polls=poll_no,
-                        last_capacity_result=status_text,
-                        next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
-                    )
-                    if now - last_launch >= DIRECT_PROBE_INTERVAL and now >= launch_block_until:
-                        target_ad = ads[probe_index % len(ads)]
-                        probe_index = (probe_index + 1) % len(ads)
-                        source = "periodic direct probe (capacity report can miss slots)"
-                        log(f"poll {poll_no}: capacity {status_text}; {int(now - last_launch)}s since last launch -> direct probe")
-                    else:
-                        log(f"poll {poll_no}: capacity {status_text} (next poll ~{POLL_INTERVAL}s)")
-                        usage_fails = 0
-                        sleep_poll()
-                        continue
-                else:
-                    target_ad = available_ads[0]
-                    source = "fallback direct launch" if fallback else "capacity report AVAILABLE"
-                    update_status(
-                        polls=poll_no,
-                        last_capacity_result=f"FALLBACK ({target_ad})" if fallback else f"AVAILABLE ({target_ad})",
-                        next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
-                    )
                 now = time.time()
                 if now < launch_block_until:
-                    log(f"poll {poll_no}: {source} ({target_ad}), but launch cooldown {int(launch_block_until - now)}s remaining")
-                    sleep_poll()
+                    update_status(
+                        polls=poll_no,
+                        next_allowed_launch_time=launch_block_until,
+                    )
+                    log(f"poll {poll_no}: launch cooldown {int(launch_block_until - now)}s remaining")
+                    sleep_until(launch_block_until)
                     continue
-                if now - last_launch < MIN_LAUNCH_GAP:
-                    wait = MIN_LAUNCH_GAP - (now - last_launch)
-                    log(f"poll {poll_no}: {source} ({target_ad}), honoring min launch gap {int(wait)}s")
-                    time.sleep(wait + random.uniform(0, 3))
+                due_at = last_launch + max(DIRECT_PROBE_INTERVAL, MIN_LAUNCH_GAP)
+                if now < due_at:
+                    update_status(
+                        polls=poll_no,
+                        next_allowed_launch_time=due_at,
+                    )
+                    log(f"poll {poll_no}: next direct launch probe in {int(due_at - now)}s")
+                    sleep_until(due_at)
                     continue
+                target_ad = ads[probe_index % len(ads)]
+                probe_index = (probe_index + 1) % len(ads)
+                source = "direct launch probe"
                 if not clock_ok:
-                    log(f"poll {poll_no}: {source} ({target_ad}), but local clock is unsafe; skipping launch")
+                    log(f"poll {poll_no}: direct probe due ({target_ad}), but local clock is unsafe; skipping launch")
                     if time.time() - last_clock_check >= 120:
                         clock_ok = check_clock()
                         last_clock_check = time.time()
-                    sleep_poll()
+                    sleep_until(time.time() + 30)
                     continue
+                update_status(
+                    polls=poll_no,
+                    last_capacity_result="PROBING",
+                    next_allowed_launch_time=launch_block_until,
+                )
 
                 try:
                     compartment_ids = active_compartment_ids(ident, tenancy)
@@ -1026,14 +891,14 @@ def main():
                             pending_token = None
                             transient = 0
                             rate_block = RATE_BLOCK_START
-                            log(f"attempt {attempts}: capacity gone before launch (no capacity); back to polling")
+                            log(f"attempt {attempts}: capacity gone before launch (no capacity); next direct probe in {DIRECT_PROBE_INTERVAL}s")
                             update_status(
                                 polls=poll_no,
                                 launch_attempts=attempts,
+                                last_capacity_result="OUT_OF_HOST_CAPACITY",
                                 last_error=f"attempt {attempts}: out of host capacity",
-                                next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
+                                next_allowed_launch_time=max(launch_block_until, last_launch + DIRECT_PROBE_INTERVAL),
                             )
-                            sleep_poll()
                             continue
                         if kind == "rate":
                             pending_token = None
@@ -1051,7 +916,7 @@ def main():
                             rate_limit_block_until = launch_block_until
                             log(
                                 f"attempt {attempts}: rate limited ({text[:200]}), blocking launches {wait_s}s "
-                                f"(retry-after header={retry_after}; capacity polling continues)"
+                                f"(retry-after header={retry_after})"
                             )
                             update_status(
                                 polls=poll_no,
@@ -1061,7 +926,6 @@ def main():
                                 next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
                             )
                             rate_block = min(rate_block * 2, RATE_BLOCK_MAX)
-                            sleep_poll()
                             continue
                         if kind == "fatal":
                             pending_token = None

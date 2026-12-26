@@ -7,9 +7,8 @@ This is a port of a local retry loop (`a1-retry.py`) to GitHub Actions.
 ## How it works
 
 - One GitHub Actions run hunts continuously for **5 hours 15 minutes** (`RUN_SECONDS=18900`):
-  - Read-only `CreateComputeCapacityReport` polling every 10s (±2s jitter) — launches immediately if it reports `AVAILABLE`.
-  - Real `launch_instance` direct probe about every 150s even while the report says `OUT_OF_HOST_CAPACITY` (the report is only a best-effort snapshot and can miss slots).
-  - Roughly **two real 2 OCPU / 12 GB launch attempts per 5 minutes** (~24/hour).
+  - Real `launch_instance` attempt for **2 OCPU / 12 GB** every **150 seconds** (~24/hour), rotating across availability domains. No read-only capacity-report polling is used.
+  - This follows the direct-launch approach used by community scripts (GhostDev ~60s rounds, controlcloud ~120s, startups.town/CodeWing ~13-15 min); 150s keeps us between them while avoiding the aggressive launch throttling seen earlier.
 - When the 5h15m window ends with no instance, the job queues the next run of this workflow itself using `workflow_dispatch` (the same `GITHUB_TOKEN` the run already has). A `*/15 * * * *` cron remains only as a backup; GitHub's scheduled triggers can be delayed or dropped and are not relied on for continuity.
 - `concurrency` (group `oci-a1-hunt`, `cancel-in-progress: false`) guarantees only one hunt run executes at a time, and the lock file is a second guard.
 - Pre-launch Always Free guardrails, measured against live tenancy state across active compartments and availability domains:
@@ -34,7 +33,8 @@ Set up a dedicated API key in OCI, add it here, and **delete that API key once t
 ## Verification status
 
 - Guardrail helpers, classifier, retry-token logic, status handling: unit-tested locally on the source loop.
-- Verified on GitHub Actions (2026-12-26, two `workflow_dispatch` runs): Ubuntu runner installed the OCI SDK, wrote secrets to files, authenticated, resolved image/subnet, passed clock/home-region checks and guardrails, polled the capacity report, made 2 real `launch_instance` probes per short run (all returned out of host capacity), and exited cleanly.
+- Verified on GitHub Actions (2026-12-26, two short `workflow_dispatch` runs of the earlier polling version): Ubuntu runner installed the OCI SDK, wrote secrets to files, authenticated, resolved image/subnet, passed clock/home-region checks and guardrails, made real `launch_instance` probes (all returned out of host capacity), and exited cleanly.
+- Verified locally with the direct-launch-only script (15s window): started, logged `next direct launch probe in 6s`, ran one real `launch_instance` probe at ~10s (capacity gone), logged `next direct probe in 150s`, and exited cleanly at the window deadline.
 - Verified separately on this repo: a workflow step using `GITHUB_TOKEN` with `actions: write` can dispatch another `workflow_dispatch` workflow run (test workflows since removed).
 - **Not yet verified live:** the full 5h15m window chaining into the next run, and the complete `launch → PROVISIONING → RUNNING → public IP → issue/disable` path. No Always Free A1 capacity has been available yet.
 - GitHub-hosted runner cron can be delayed or occasionally skipped at busy times; the self-chaining design exists so continuity does not depend on it.
