@@ -627,7 +627,7 @@ def main():
         log(ctx["home_warning"])
     if RUN_SECONDS > 0:
         launch_block_until = time.time()
-        last_launch = time.time() - (DIRECT_PROBE_INTERVAL - 10)
+        last_launch = time.time()
     else:
         launch_block_until = time.time() + INITIAL_LAUNCH_BLOCK
         last_launch = time.time()
@@ -646,7 +646,7 @@ def main():
         f"storage max {int(MAX_TOTAL_STORAGE_GBS)} GB (boot {BOOT_GBS} GB), shape {SHAPE} only"
     )
     if RUN_SECONDS > 0:
-        log(f"Run window: {RUN_SECONDS}s; first direct probe due after ~10s; no restart cooldown")
+        log(f"Run window: {RUN_SECONDS}s; first direct probe due after ~{DIRECT_PROBE_INTERVAL}s; no restart cooldown")
         deadline = time.monotonic() + RUN_SECONDS
     else:
         log(f"Launch cooldown: no launch attempts for {INITIAL_LAUNCH_BLOCK}s after start")
