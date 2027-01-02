@@ -35,6 +35,7 @@ LOCK_PATH = HOME / "a1-retry.lock"
 PUBKEY_PATH = HOME / ".ssh" / "oci_main.pub"
 
 NAME = "Main"
+EXPECTED_REGION = "ap-mumbai-1"
 SHAPE = "VM.Standard.A1.Flex"
 OCPUS = 2.0
 MEMORY_GBS = 12.0
@@ -198,6 +199,10 @@ def log(msg):
     logger.info(msg)
 
 
+class FatalError(RuntimeError):
+    pass
+
+
 def fail(msg):
     log(msg)
     if not update_status(_tries=5, state="fatal_error", last_error=str(msg)[:200]):
@@ -309,12 +314,12 @@ def classify_service_error(exc):
         return "fatal"
     if BILLING_RE.search(text):
         return "fatal"
+    if code in ("TooManyRequests", "Throttled") or status == 429 or RATE_RE.search(text):
+        return "rate"
     capacity_worded = bool(CAPACITY_RE.search(message))
     plausible = status is None or status in (400, 429) or (isinstance(status, int) and 500 <= status < 600)
     if capacity_worded and code not in ("LimitExceeded", "QuotaExceeded", "ServiceLimitExceeded", "InvalidatedRetryToken") and plausible:
         return "capacity"
-    if code in ("TooManyRequests", "Throttled") or status == 429:
-        return "rate"
     if code == "InvalidatedRetryToken":
         return "token"
     if code in FATAL_CODES or status in (400, 401, 403, 404, 405, 409):
@@ -375,25 +380,23 @@ def resolve_resources(cfg):
     ident = oci.identity.IdentityClient(cfg, retry_strategy=oci.retry.NoneRetryStrategy(), circuit_breaker_strategy=oci.circuit_breaker.NoCircuitBreakerStrategy())
     block = oci.core.BlockstorageClient(cfg, retry_strategy=oci.retry.NoneRetryStrategy(), circuit_breaker_strategy=oci.circuit_breaker.NoCircuitBreakerStrategy())
 
+    configured_region = cfg.get("region")
+    if configured_region != EXPECTED_REGION:
+        raise RuntimeError(
+            f"configured region {configured_region!r} is not {EXPECTED_REGION}; refusing to launch outside the expected home region"
+        )
+
+    subs = ident.list_region_subscriptions(tenancy).data
+    home_region = next((s.region_name for s in subs if getattr(s, "is_home_region", False)), None)
+    if home_region != EXPECTED_REGION:
+        raise RuntimeError(
+            f"tenancy home region {home_region!r} is not {EXPECTED_REGION}; refusing to launch because Always Free compute exists only in the home region"
+        )
+
     ads = [a.name for a in ident.list_availability_domains(compartment_id=tenancy).data]
     if not ads:
         raise RuntimeError("No availability domains returned for the tenancy")
     compartment_ids = active_compartment_ids(ident, tenancy)
-
-    home_region = None
-    home_warning = None
-    try:
-        subs = ident.list_region_subscriptions(tenancy).data
-        home_region = next((s.region_name for s in subs if getattr(s, "is_home_region", False)), None)
-    except Exception as exc:
-        home_warning = f"WARNING: could not verify home region ({type(exc).__name__}: {str(exc)[:150]}); continuing with configured region {cfg.get('region')}"
-    if home_region is None and home_warning is None:
-        home_warning = f"WARNING: no region subscription marked as home; cannot verify configured region {cfg.get('region')} is the home region"
-    if home_region and cfg.get("region") and home_region != cfg.get("region"):
-        raise RuntimeError(
-            f"configured region {cfg.get('region')} is not the tenancy home region {home_region}; "
-            "refusing to launch because Always Free compute exists only in the home region"
-        )
 
     vcns = oci.pagination.list_call_get_all_results(
         net.list_vcns, compartment_id=tenancy, display_name="Main-VCN"
@@ -437,7 +440,6 @@ def resolve_resources(cfg):
         "image_id": images[0].id,
         "image_name": images[0].display_name,
         "home_region": home_region,
-        "home_warning": home_warning,
     }
 
 
@@ -445,8 +447,6 @@ def run_check(ctx):
     print("CHECK MODE: read-only; no launch requests will be sent")
     print(f"region: {ctx['cfg'].get('region')}")
     print(f"home region: {ctx['home_region'] or 'unknown'}")
-    if ctx["home_warning"]:
-        print(ctx["home_warning"])
     print(f"availability domains: {', '.join(ctx['ads'])}")
     print(f"compartments: {len(ctx['compartment_ids'])} active (root + children)")
     print(f"image: {ctx['image_name']} ({ctx['image_id']})")
@@ -478,6 +478,8 @@ def wait_for_running(compute, iid):
         try:
             state = compute.get_instance(iid).data.lifecycle_state
         except Exception as exc:
+            if classify_exception(exc) == "fatal":
+                raise FatalError(f"get_instance failed fatally for {iid}: {type(exc).__name__}: {str(exc)[:200]}") from exc
             log(f"get_instance error: {type(exc).__name__}: {str(exc)[:200]}")
         if state == "RUNNING":
             return state
@@ -501,14 +503,21 @@ def fetch_public_ip(compute, net, tenancy, iid):
                 if getattr(vnic, "is_primary", True) and vnic.public_ip:
                     return vnic.public_ip
         except Exception as exc:
+            code = str(getattr(exc, "code", "") or "")
+            if classify_exception(exc) == "fatal" and code not in ("NotFound", "NotAuthorizedOrNotFound"):
+                raise FatalError(f"public IP lookup failed fatally for {iid}: {type(exc).__name__}: {str(exc)[:200]}") from exc
             log(f"public IP lookup error: {type(exc).__name__}: {str(exc)[:200]}")
         wait_with_heartbeat(PUBLIC_IP_INTERVAL)
     return None
 
 
-def resolve_with_retry(cfg):
+def resolve_with_retry(cfg, deadline=None):
     failures = 0
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            log(f"Run window ({RUN_SECONDS}s) finished during startup; exiting cleanly.")
+            update_status(state="hunting", last_error="")
+            return None
         try:
             return resolve_resources(cfg)
         except oci.exceptions.ServiceError as exc:
@@ -519,6 +528,11 @@ def resolve_with_retry(cfg):
             msg = f"setup lookup failed ({exc.status} {exc.code}: {str(exc.message)[:200]}); retrying in {wait_s}s"
             log(msg)
             update_status(state="hunting", last_error=msg[:200])
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                wait_s = min(wait_s, remaining)
             wait_with_heartbeat(wait_s)
         except (oci.exceptions.RequestException, oci.exceptions.ConnectTimeout) as exc:
             failures += 1
@@ -526,8 +540,12 @@ def resolve_with_retry(cfg):
             msg = f"setup lookup failed ({type(exc).__name__}: {str(exc)[:200]}); retrying in {wait_s}s"
             log(msg)
             update_status(state="hunting", last_error=msg[:200])
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                wait_s = min(wait_s, remaining)
             wait_with_heartbeat(wait_s)
-
 
 def main():
     if CHECK_ONLY:
@@ -595,8 +613,9 @@ def main():
         log(traceback.format_exc())
         update_status(_tries=5, state="fatal_error", last_error=msg[:200])
         sys.exit(1)
+    run_deadline = time.monotonic() + RUN_SECONDS if RUN_SECONDS > 0 else None
     try:
-        ctx = resolve_with_retry(cfg)
+        ctx = resolve_with_retry(cfg, run_deadline)
     except KeyboardInterrupt:
         log("Stopped by user (Ctrl+C) during startup.")
         update_status(state="stopped", last_error="Stopped by user (Ctrl+C)")
@@ -613,6 +632,9 @@ def main():
         update_status(_tries=5, state="fatal_error", last_error=msg[:200])
         sys.exit(1)
 
+    if ctx is None:
+        return 0
+
     tenancy = ctx["tenancy"]
     compute = ctx["compute"]
     net = ctx["net"]
@@ -623,8 +645,6 @@ def main():
     subnet_id = ctx["subnet_id"]
     image_id = ctx["image_id"]
     image_name = ctx["image_name"]
-    if ctx["home_warning"]:
-        log(ctx["home_warning"])
     if RUN_SECONDS > 0:
         launch_block_until = time.time()
         last_launch = time.time()
@@ -647,7 +667,7 @@ def main():
     )
     if RUN_SECONDS > 0:
         log(f"Run window: {RUN_SECONDS}s; first direct probe due after ~{DIRECT_PROBE_INTERVAL}s; no restart cooldown")
-        deadline = time.monotonic() + RUN_SECONDS
+        deadline = run_deadline
     else:
         log(f"Launch cooldown: no launch attempts for {INITIAL_LAUNCH_BLOCK}s after start")
         deadline = None
@@ -670,6 +690,7 @@ def main():
     listfail = 0
     usage_fails = 0
     pending_token = None
+    pending_ad = None
     probe_index = 0
     update_status(
         state="hunting",
@@ -720,7 +741,7 @@ def main():
                     last_error=f"instance list failed: {type(exc).__name__}",
                     next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
                 )
-                wait_with_heartbeat(wait_s)
+                sleep_until(time.time() + wait_s)
                 continue
             listfail = 0
 
@@ -738,10 +759,11 @@ def main():
                 update_status(polls=poll_no, next_allowed_launch_time=None)
                 if chosen_state == "TERMINATING":
                     log(f"Instance '{NAME}' is TERMINATING ({chosen.id}); waiting for it to fully terminate before any new launch.")
-                    wait_with_heartbeat(20)
+                    sleep_until(time.time() + 20)
                     continue
                 iid = chosen.id
                 pending_token = None
+                pending_ad = None
                 transient = 0
                 log(f"Instance '{NAME}' already exists: {iid} (state {chosen.lifecycle_state})")
             else:
@@ -769,8 +791,11 @@ def main():
                     log(f"poll {poll_no}: next direct launch probe in {int(due_at - now)}s")
                     sleep_until(due_at)
                     continue
-                target_ad = ads[probe_index % len(ads)]
-                probe_index = (probe_index + 1) % len(ads)
+                if pending_token is not None and pending_ad:
+                    target_ad = pending_ad
+                else:
+                    target_ad = ads[probe_index % len(ads)]
+                    probe_index = (probe_index + 1) % len(ads)
                 source = "direct launch probe"
                 if not clock_ok:
                     log(f"poll {poll_no}: direct probe due ({target_ad}), but local clock is unsafe; skipping launch")
@@ -796,7 +821,7 @@ def main():
                     wait_s = backoff_wait(listfail)
                     log(f"pre-launch compartment refresh failed (#{listfail}, {kind}): {type(exc).__name__}: {str(exc)[:300]}; not launching; retrying in {wait_s}s")
                     update_status(polls=poll_no, last_capacity_result="ERROR", last_error=f"pre-launch compartment refresh failed: {type(exc).__name__}")
-                    wait_with_heartbeat(wait_s)
+                    sleep_until(time.time() + wait_s)
                     continue
 
                 try:
@@ -809,7 +834,7 @@ def main():
                     wait_s = backoff_wait(listfail)
                     log(f"pre-launch instance list failed (#{listfail}, {kind}): {type(exc).__name__}: {str(exc)[:300]}; not launching; retrying in {wait_s}s")
                     update_status(polls=poll_no, last_capacity_result="ERROR", last_error=f"pre-launch instance list failed: {type(exc).__name__}")
-                    wait_with_heartbeat(wait_s)
+                    sleep_until(time.time() + wait_s)
                     continue
 
                 fresh_mains = main_instances(fresh)
@@ -822,6 +847,7 @@ def main():
                         )
                     iid = fresh_mains[0].id
                     pending_token = None
+                    pending_ad = None
                     transient = 0
                     log(f"Instance '{NAME}' appeared before launch: {iid} (state {fresh_mains[0].lifecycle_state}); not launching.")
                     update_status(polls=poll_no, last_capacity_result="INSTANCE_FOUND", public_ip="", next_allowed_launch_time=None)
@@ -838,7 +864,7 @@ def main():
                         wait_s = backoff_wait(usage_fails)
                         log(f"storage check failed (#{usage_fails}, {kind}): {type(exc).__name__}: {str(exc)[:200]}; not launching; retrying in {wait_s}s")
                         update_status(polls=poll_no, last_error=f"storage check failed: {type(exc).__name__}")
-                        wait_with_heartbeat(wait_s)
+                        sleep_until(time.time() + wait_s)
                         continue
 
                     violations = []
@@ -873,6 +899,8 @@ def main():
                             opc_retry_token=token,
                         )
                         pending_token = None
+                        pending_ad = None
+                        rate_block = RATE_BLOCK_START
                         transient = 0
                         iid = resp.data.id
                         log(f"CREATED on attempt {attempts}: {iid} (state {resp.data.lifecycle_state})")
@@ -887,8 +915,8 @@ def main():
                         text = f"{exc.status} {exc.code}: {exc.message}"
                         if kind == "capacity":
                             pending_token = None
+                            pending_ad = None
                             transient = 0
-                            rate_block = RATE_BLOCK_START
                             log(f"attempt {attempts}: capacity gone before launch (no capacity); next direct probe in {DIRECT_PROBE_INTERVAL}s")
                             update_status(
                                 polls=poll_no,
@@ -900,6 +928,7 @@ def main():
                             continue
                         if kind == "rate":
                             pending_token = None
+                            pending_ad = None
                             transient = 0
                             rate_limit_hits += 1
                             retry_after = None
@@ -926,13 +955,16 @@ def main():
                             continue
                         if kind == "fatal":
                             pending_token = None
+                            pending_ad = None
                             return fail(f"FATAL error on attempt {attempts} - stopping, nothing to retry: {text}")
                         if kind == "token":
                             pending_token = None
+                            pending_ad = None
                             transient += 1
                             log(f"attempt {attempts}: retry token rejected ({text[:200]}), minting new token and reconciling ({transient}/{MAX_TRANSIENT})")
                         else:
                             pending_token = token
+                            pending_ad = target_ad
                             transient += 1
                             log(f"attempt {attempts}: unusual error ({transient}/{MAX_TRANSIENT}): {text[:300]}; retrying with same token after reconcile")
                         update_status(
@@ -942,7 +974,7 @@ def main():
                             next_allowed_launch_time=max(launch_block_until, last_launch + MIN_LAUNCH_GAP),
                         )
 
-                        time.sleep(10)
+                        sleep_until(time.time() + 10)
                         try:
                             found = main_instances(list_all_instances(compute, compartment_ids))
                         except Exception as rexc:
@@ -953,7 +985,7 @@ def main():
                             wait_s = backoff_wait(listfail)
                             log(f"cannot reconcile after ambiguous launch (#{listfail}, {rkind}): {type(rexc).__name__}: {str(rexc)[:200]}; not launching again until instance list works; retrying in {wait_s}s")
                             update_status(polls=poll_no, last_error=f"reconcile failed: {type(rexc).__name__}")
-                            wait_with_heartbeat(wait_s)
+                            sleep_until(time.time() + wait_s)
                             continue
                         if found:
                             bad_main = wrong_shape_main(found)
@@ -964,16 +996,18 @@ def main():
                                 )
                             iid = found[0].id
                             pending_token = None
+                            pending_ad = None
                             transient = 0
                             log(f"Launch reported an error, but instance exists: {iid}")
                             update_status(polls=poll_no, last_capacity_result="INSTANCE_FOUND")
                         else:
                             if transient >= MAX_TRANSIENT:
                                 return fail(f"Stopping after {MAX_TRANSIENT} consecutive unusual errors so we can inspect.")
-                            time.sleep(SLEEP_TRANSIENT)
+                            sleep_until(time.time() + SLEEP_TRANSIENT)
                             continue
                     except Exception as exc:
                         pending_token = token
+                        pending_ad = target_ad
                         transient += 1
                         log(f"attempt {attempts}: unexpected error ({transient}/{MAX_TRANSIENT}): {type(exc).__name__}: {str(exc)[:300]}; retrying with same token after reconcile")
                         log(traceback.format_exc())
@@ -985,7 +1019,7 @@ def main():
                         )
                         if isinstance(exc, (TypeError, ValueError, KeyError, AttributeError, NameError, ImportError)):
                             return fail("Non-network programming/config error - stopping.")
-                        time.sleep(10)
+                        sleep_until(time.time() + 10)
                         try:
                             found = main_instances(list_all_instances(compute, compartment_ids))
                         except Exception as rexc:
@@ -996,7 +1030,7 @@ def main():
                             wait_s = backoff_wait(listfail)
                             log(f"cannot reconcile after ambiguous launch (#{listfail}, {rkind}): {type(rexc).__name__}: {str(rexc)[:200]}; not launching again until instance list works; retrying in {wait_s}s")
                             update_status(polls=poll_no, last_error=f"reconcile failed: {type(rexc).__name__}")
-                            wait_with_heartbeat(wait_s)
+                            sleep_until(time.time() + wait_s)
                             continue
                         if found:
                             bad_main = wrong_shape_main(found)
@@ -1007,13 +1041,14 @@ def main():
                                 )
                             iid = found[0].id
                             pending_token = None
+                            pending_ad = None
                             transient = 0
                             log(f"Launch reported an error, but instance exists: {iid}")
                             update_status(polls=poll_no, last_capacity_result="INSTANCE_FOUND")
                         else:
                             if transient >= MAX_TRANSIENT:
                                 return fail(f"Stopping after {MAX_TRANSIENT} consecutive unusual errors so we can inspect.")
-                            time.sleep(SLEEP_TRANSIENT)
+                            sleep_until(time.time() + SLEEP_TRANSIENT)
                             continue
 
             if not iid:
@@ -1051,17 +1086,19 @@ def main():
                 except OSError:
                     pass
                 update_status(state="hunting", polls=poll_no, public_ip="", last_capacity_result=f"{state} before RUNNING")
-                time.sleep(10)
+                sleep_until(time.time() + 10)
                 continue
             if state in ("STOPPED", "STOPPING"):
                 log(f"WARNING: instance {iid} is {state}; it still holds the A1 allocation so no second instance will be launched. Start it from the console if needed.")
                 update_status(state="hunting", polls=poll_no, last_error=f"instance {state} (still holds A1 allocation)")
-                time.sleep(30)
+                sleep_until(time.time() + 30)
                 continue
             log(f"WARNING: instance {iid} did not reach RUNNING within timeout (last state {state}); keeping watch on it from the top of the loop; no second instance will be launched.")
             update_status(state="hunting", polls=poll_no, last_capacity_result=f"last state {state}")
-            time.sleep(30)
+            sleep_until(time.time() + 30)
             continue
+    except FatalError as exc:
+        return fail(f"FATAL: {exc}")
     except KeyboardInterrupt:
         log("Stopped by user (Ctrl+C). Safe to rerun: duplicate check prevents a second instance.")
         update_status(state="stopped", last_error="Stopped by user (Ctrl+C)")

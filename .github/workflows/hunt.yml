@@ -47,6 +47,7 @@ jobs:
           chmod 644 ~/.ssh/oci_main.pub
 
       - name: Hunt for A1 capacity
+        id: hunt
         env:
           RUN_SECONDS: "18900"
         run: python a1-retry.py
@@ -68,22 +69,39 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -f "$HOME/a1-result.txt" ]; then
-            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2 || true)
-            if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
-              EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --search "OCI A1 instance is ready in:title" --limit 1 --json number --jq 'length' || echo 0)
-              if [ "$EXISTING" = "0" ]; then
-                gh issue create -R "$GITHUB_REPOSITORY" \
-                  --assignee "$GITHUB_REPOSITORY_OWNER" \
-                  --title "OCI A1 instance is ready: $IP" \
-                  --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled." || true
-              fi
-              gh workflow disable "hunt.yml" -R "$GITHUB_REPOSITORY" || true
+          STATE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state",""))' "$HOME/a1-status.json" 2>/dev/null || true)
+          FAILED=0
+          if [ "$STATE" = "fatal_error" ]; then
+            echo "::error::Hunt stopped with fatal_error; disabling hunt.yml so cron does not retry a broken setup."
+            if ! gh workflow disable "hunt.yml" -R "$GITHUB_REPOSITORY"; then
+              echo "::error::failed to disable workflow after fatal_error"
+              FAILED=1
             fi
           fi
 
+          if [ -f "$HOME/a1-result.txt" ]; then
+            IP=$(grep '^public_ip=' "$HOME/a1-result.txt" | head -1 | cut -d= -f2 || true)
+            if [ -n "$IP" ] && [ "$IP" != "PENDING" ]; then
+              EXISTING=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --search "OCI A1 instance is ready in:title" --limit 1 --json number --jq 'length' 2>/dev/null || true)
+              if [ "$EXISTING" != "1" ]; then
+                if ! gh issue create -R "$GITHUB_REPOSITORY" \
+                  --assignee "$GITHUB_REPOSITORY_OWNER" \
+                  --title "OCI A1 instance is ready: $IP" \
+                  --body "The Always Free A1 instance Main is running at $IP. Connect with: ssh -i <your oci_main private key> ubuntu@$IP. This hunt workflow is being disabled."; then
+                  echo "::error::failed to create success issue"
+                  FAILED=1
+                fi
+              fi
+              if ! gh workflow disable "hunt.yml" -R "$GITHUB_REPOSITORY"; then
+                echo "::error::failed to disable workflow after instance creation"
+                FAILED=1
+              fi
+            fi
+          fi
+          exit "$FAILED"
+
       - name: Chain next hunt run
-        if: success()
+        if: always() && steps.hunt.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
